@@ -3,8 +3,9 @@ name = "dupe-be-gone"
 version = "0.1.0"
 edition = "2021"
 description = "A multi-threaded duplicate file cleaner usable as a CLI application."
-license = "GPL-3.0"
-keywords = ["cli", "duplicate-detection", "duplicate"]
+license = "GPL-3.0-only"
+keywords = ["cli", "duplicate-detection", "duplicate", "dedupe"]
+categories = ["command-line-utilities", "filesystem"]
 repository = "https://github.com/nullscry/dupe-be-gone"
 exclude = [".github/", ".gitignore"]
 
@@ -12,10 +13,6 @@ exclude = [".github/", ".gitignore"]
 clap = { version = "4.0.32", features = ["derive"] }
 rayon = "1.6.1"
 sha2 = "0.10.6"
-
-[[bin]]
-name = "dupe-be-gone"
-path = "src/main.rs"
 
 [dev-dependencies]
 tempfile = "3.27.0"
