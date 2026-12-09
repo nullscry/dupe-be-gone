@@ -1,7 +1,8 @@
 name: Release
 
-# Pushing a vX.Y.Z tag builds binaries for each platform and attaches them
-# to a GitHub release for that tag.
+# Pushing a vX.Y.Z tag builds binaries for each platform, attaches them to a
+# GitHub release for that tag, and publishes the crate to crates.io using
+# Trusted Publishing (no stored API token).
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -92,3 +93,21 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  crates-io:
+    name: Publish to crates.io
+    needs: dist # only publish once every platform has built and tested
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/dupe-be-gone
+    permissions:
+      id-token: write # required for Trusted Publishing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

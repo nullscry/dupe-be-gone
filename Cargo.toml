@@ -6,6 +6,7 @@ description = "A multi-threaded duplicate file cleaner usable as a CLI applicati
 license = "GPL-3.0"
 keywords = ["cli", "duplicate-detection", "duplicate"]
 repository = "https://github.com/nullscry/dupe-be-gone"
+exclude = [".github/", ".gitignore"]
 
 [dependencies]
 clap = { version = "4.0.32", features = ["derive"] }
