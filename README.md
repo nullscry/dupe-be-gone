@@ -5,13 +5,14 @@
 [![Crate Status](https://img.shields.io/crates/v/dupe-be-gone.svg)](https://crates.io/crates/dupe-be-gone)
 [![Docs Status](https://docs.rs/dupe-be-gone/badge.svg)](https://docs.rs/crate/dupe-be-gone/)
 
-A Multi-threaded duplicate file cleaner usuable as a CLI application.
+A multi-threaded duplicate file cleaner usable as a CLI application.
 
-## Target Plaforms
+## Target Platforms
 
 - aarch64-linux
 - x86_64-linux
 - x86_64-macos
+- aarch64-macos (Apple Silicon)
 - x86_64-windows
 
 ## Installation
@@ -56,17 +57,28 @@ A Multi-threaded duplicate file cleaner usuable as a CLI application.
 
 ```sh
 dupe-be-gone --help
-A simple CLI to recursively find and remove duplicate files
+A multi-threaded duplicate file cleaner usable as a CLI application.
 
-Usage: dupe-be-gone [OPTIONS] [FILE_DIR]
+Usage: dupe-be-gone [OPTIONS] <DIR>
 
 Arguments:
-  [FILE_DIR]  Name of the directory to start recursive dupelicate search
+  <DIR>  Directory to search recursively for duplicate files
 
 Options:
-  -c, --combined           Whether to consider comparing files from different directories
-  -s, --silent             Whether to print outputs of details
-  -t, --threads <THREADS>  Number of threads to use. Higher values will speed up the process. But higher values might also hog resources [default: 128]
-  -h, --help               Print help information
-  -V, --version            Print version information
+  -c, --combined           Also treat files in different directories as duplicates of each other. By default, only files within the same directory are compared
+  -s, --silent             Don't print progress messages
+  -t, --threads <THREADS>  Number of threads to use for hashing. Higher values can speed up the search, but also use more resources [default: 128]
+  -h, --help               Print help
+  -V, --version            Print version
 ```
+
+### How it works
+
+- Files are compared by the SHA-256 hash of their contents, hashed in parallel.
+- By default, only files in the same directory count as duplicates of each
+  other. Use `--combined` to compare across the whole tree.
+- For each group of duplicates you pick one file to keep, or `0` to keep them
+  all. Nothing is deleted until every group has been answered; if input ends
+  early, the tool exits without deleting anything.
+- Symlinks and special files are never followed or deleted, and files that
+  can't be read are reported and skipped.

@@ -4,198 +4,191 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     error::Error,
-    fs, io,
+    fs,
+    io::{self, BufRead},
     path::{Path, PathBuf},
 };
 
 /// A simple CLI to recursively find and remove duplicate files.
 #[derive(Parser, Debug)]
-#[command(name = "dupe-be-gone", author = "nullscry", version = "0.1", about, long_about = None)]
+#[command(name = "dupe-be-gone", author = "nullscry", version, about, long_about = None)]
 struct Args {
-    /// Name of the directory to start recursive dupelicate search.
-    #[arg(value_name = "FILE_DIR")]
-    directory: Option<PathBuf>,
+    /// Directory to search recursively for duplicate files.
+    #[arg(value_name = "DIR")]
+    directory: PathBuf,
 
-    /// Whether to consider comparing files from different directories.
-    #[arg(short, long, action)]
+    /// Also treat files in different directories as duplicates of each other.
+    /// By default, only files within the same directory are compared.
+    #[arg(short, long)]
     combined: bool,
 
-    /// Whether to print outputs of details.
-    #[arg(short, long, action)]
+    /// Don't print progress messages.
+    #[arg(short, long)]
     silent: bool,
 
-    /// Number of threads to use. Higher values will speed up the process. But higher values might also hog resources.
+    /// Number of threads to use for hashing. Higher values can speed up the
+    /// search, but also use more resources.
     #[arg(short, long, default_value_t = 128)]
     threads: usize,
 }
 
-// one possible implementation of walking a directory only visiting files
-fn visit_dirs(dir: &Path, all_files: &mut Vec<PathBuf>) -> io::Result<()> {
-    if dir.is_dir() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                visit_dirs(&path, all_files)?;
-            } else {
-                all_files.push(path);
+type Hash = [u8; 32];
+
+/// Recursively collect every regular file under `dir`.
+///
+/// Symlinks are skipped, never followed: following them could report a link
+/// and its own target as duplicates (deleting the real file), and a symlink
+/// loop would recurse forever. Other special files (FIFOs, sockets, devices)
+/// are skipped too, since reading them can block or never end.
+/// Subdirectories that can't be read are reported and skipped.
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if let Err(e) = collect_files(&path, files) {
+                eprintln!("Skipping directory {}: {}", path.display(), e);
             }
+        } else if file_type.is_file() {
+            files.push(path);
         }
     }
     Ok(())
 }
 
-fn get_file_hash(filepath: PathBuf) -> (PathBuf, Vec<u8>) {
+/// SHA-256 of a file's contents.
+fn hash_file(path: &Path) -> io::Result<Hash> {
+    let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut file = fs::File::open(filepath.as_path()).unwrap();
-    let parent = filepath
-        .parent()
-        .unwrap_or_else(|| Path::new("/"))
-        .display()
-        .to_string();
-    let mut parent = parent.as_bytes();
-
-    let _bytes_written = io::copy(&mut file, &mut hasher).unwrap();
-    let _bytes_written = io::copy(&mut parent, &mut hasher).unwrap();
-    let hash_bytes = hasher.finalize().as_slice().to_vec();
-    (filepath, hash_bytes)
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().into())
 }
 
-fn get_file_hash_combined(filepath: PathBuf) -> (PathBuf, Vec<u8>) {
-    let mut hasher = Sha256::new();
-    let mut file = fs::File::open(filepath.as_path()).unwrap();
-
-    let _bytes_written = io::copy(&mut file, &mut hasher).unwrap();
-    let hash_bytes = hasher.finalize().as_slice().to_vec();
-    (filepath, hash_bytes)
-}
-
-fn hash_files_func(
-    all_files: Vec<PathBuf>,
+/// Group files with identical contents. Unless `combined` is set, only files
+/// in the same directory are grouped together. Files that can't be read are
+/// reported and left out. Returns only groups with more than one file, sorted
+/// so the output is stable between runs.
+fn find_duplicates(
+    files: Vec<PathBuf>,
     combined: bool,
     num_threads: usize,
-) -> HashMap<Vec<u8>, Vec<PathBuf>> {
+) -> Result<Vec<Vec<PathBuf>>, rayon::ThreadPoolBuildError> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
-        .build()
-        .unwrap();
+        .build()?;
 
-    let h_func: fn(PathBuf) -> (PathBuf, Vec<u8>) = if combined {
-        get_file_hash_combined
-    } else {
-        get_file_hash
-    };
-
-    pool.install(|| {
-        let file_hashes = all_files
+    let hashed: Vec<(PathBuf, io::Result<Hash>)> = pool.install(|| {
+        files
             .into_par_iter()
-            .map(h_func)
-            .collect::<HashMap<PathBuf, Vec<u8>>>();
-
-        let mut hash_groups = HashMap::new();
-
-        for (val, key) in file_hashes {
-            hash_groups.entry(key).or_insert_with(Vec::new).push(val);
-        }
-        hash_groups
-            .into_par_iter()
-            .filter(|(_key, val)| val.len() > 1)
+            .map(|path| {
+                let hash = hash_file(&path);
+                (path, hash)
+            })
             .collect()
-    })
+    });
+
+    // The directory is part of the grouping key, not mixed into the hash, so
+    // contents and paths can never run together and collide.
+    let mut groups: HashMap<(Option<PathBuf>, Hash), Vec<PathBuf>> = HashMap::new();
+    for (path, hash) in hashed {
+        match hash {
+            Ok(hash) => {
+                let dir = if combined {
+                    None
+                } else {
+                    path.parent().map(Path::to_path_buf)
+                };
+                groups.entry((dir, hash)).or_default().push(path);
+            }
+            Err(e) => eprintln!("Skipping {}: {}", path.display(), e),
+        }
+    }
+
+    let mut duplicates: Vec<Vec<PathBuf>> = groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort();
+            group
+        })
+        .collect();
+    duplicates.sort();
+    Ok(duplicates)
+}
+
+/// Ask which of `count` files to keep, re-asking until the answer is a number
+/// from 0 (keep all) to `count`. Returns `None` if input ends first.
+fn ask_which_to_keep(input: &mut impl BufRead, count: usize) -> io::Result<Option<usize>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        match line.trim().parse::<usize>() {
+            Ok(n) if n <= count => return Ok(Some(n)),
+            _ => eprintln!("Please enter a number from 0 to {}.", count),
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+    let target_dir = args.directory.as_path();
 
-    let target_dir = args
-        .directory
-        .expect("Please provide a proper path for directory.");
-
-    let target_dir = &target_dir.as_path();
-
-    if !Path::new(target_dir).exists() {
-        println!(
-            "Given path to directory {} does not exist.",
-            target_dir.display()
-        );
-        return Ok(());
+    if !target_dir.is_dir() {
+        eprintln!("{} is not a directory.", target_dir.display());
+        std::process::exit(1);
     }
-
-    let mut all_files = Vec::new();
 
     if !args.silent {
         println!("Gathering all files...");
     }
-    visit_dirs(target_dir, &mut all_files)?;
+    let mut all_files = Vec::new();
+    collect_files(target_dir, &mut all_files)?;
 
     if !args.silent {
         println!("Finding duplicates...");
     }
-    let file_hashes = hash_files_func(all_files, args.combined, args.threads);
+    let duplicates = find_duplicates(all_files, args.combined, args.threads)?;
 
-    if file_hashes.is_empty() {
+    if duplicates.is_empty() {
         if !args.silent {
             println!("No duplicates found!");
         }
-
         return Ok(());
     }
 
-    let mut marked_files = Vec::new();
-
-    let mut user_input = String::new();
-    let mut user_choice;
-    let stdin = io::stdin();
     if !args.silent {
         println!("Starting duplicate cleaning procedure!");
     }
 
-    for files in file_hashes.values() {
+    let mut marked_files = Vec::new();
+    let mut stdin = io::stdin().lock();
+
+    for files in &duplicates {
         println!("0: <TO KEEP ALL>");
         for (i, file) in files.iter().enumerate() {
-            println!("{}: {:?}", i + 1, file);
+            println!("{}: {}", i + 1, file.display());
         }
-
         println!("Enter the number of the file you'd like TO KEEP: ");
-        loop {
-            user_input.clear();
-            match stdin.read_line(&mut user_input) {
-                Ok(_) => {}
-                Err(_) => {
-                    eprintln!("Please enter a valid input.");
-                    continue;
-                }
-            }
-            match user_input.trim().parse::<usize>() {
-                // If `optional` destructures, evaluate the block.
-                Ok(n) => {
-                    if n > files.len() {
-                        println!("Please enter a valid choice.");
-                    } else {
-                        user_choice = n;
-                        break;
-                    }
-                    // ^ Requires 3 indentations!
-                }
-                // Quit the loop when the destructure fails:
-                Err(e) => {
-                    eprintln!("Error encountered: {}", e);
-                    eprintln!("Please enter a valid number.");
-                } // ^ Why should this be required? There must be a better way!
-            }
-        }
 
-        if user_choice != 0 {
+        let Some(choice) = ask_which_to_keep(&mut stdin, files.len())? else {
+            println!("Input ended. Exiting without deleting anything.");
+            return Ok(());
+        };
+
+        if choice != 0 {
             for (i, file) in files.iter().enumerate() {
-                if i + 1 != user_choice {
+                if i + 1 != choice {
                     if !args.silent {
-                        println!("Marking file for deletion: {:?}", file);
+                        println!("Marking file for deletion: {}", file.display());
                     }
                     marked_files.push(file);
                 }
             }
         }
-
         println!();
     }
 
@@ -203,15 +196,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         match fs::remove_file(file) {
             Ok(()) => {
                 if !args.silent {
-                    println!("Deleted file {:?}", file)
+                    println!("Deleted file {}", file.display());
                 }
             }
-            Err(e) => {
-                eprintln!(
-                    "Encountered error {} when trying to delete file {:?}.",
-                    e, file
-                )
-            }
+            Err(e) => eprintln!("Could not delete {}: {}", file.display(), e),
         }
     }
 
@@ -220,4 +208,109 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    fn write(dir: &Path, rel: &str, contents: &str) -> PathBuf {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn duplicates_in(dir: &Path, combined: bool) -> Vec<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        collect_files(dir, &mut files).unwrap();
+        find_duplicates(files, combined, 2).unwrap()
+    }
+
+    #[test]
+    fn finds_duplicates_in_same_directory() {
+        let tmp = TempDir::new().unwrap();
+        let a = write(tmp.path(), "a.txt", "same");
+        let b = write(tmp.path(), "b.txt", "same");
+        write(tmp.path(), "c.txt", "different");
+
+        assert_eq!(duplicates_in(tmp.path(), false), vec![vec![a, b]]);
+    }
+
+    #[test]
+    fn default_mode_only_compares_within_a_directory() {
+        let tmp = TempDir::new().unwrap();
+        let a = write(tmp.path(), "x/a.txt", "same");
+        let b = write(tmp.path(), "y/b.txt", "same");
+
+        assert!(duplicates_in(tmp.path(), false).is_empty());
+        assert_eq!(duplicates_in(tmp.path(), true), vec![vec![a, b]]);
+    }
+
+    #[test]
+    fn hash_depends_only_on_contents() {
+        // Regression: the directory path used to be appended to the hashed
+        // contents, so different files in different directories could hash
+        // the same (e.g. "hello" in c/c/b and "helloc/" in c/b).
+        let tmp = TempDir::new().unwrap();
+        let a = write(tmp.path(), "c/c/b/f1", "hello");
+        let b = write(tmp.path(), "c/b/f2", "helloc/");
+        let c = write(tmp.path(), "other/f3", "hello");
+
+        assert_ne!(hash_file(&a).unwrap(), hash_file(&b).unwrap());
+        assert_eq!(hash_file(&a).unwrap(), hash_file(&c).unwrap());
+        assert_eq!(duplicates_in(tmp.path(), true), vec![vec![a, c]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_skipped() {
+        // Regression: a symlink and its target were reported as duplicates,
+        // so keeping the link deleted the real file.
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "real.txt", "precious");
+        std::os::unix::fs::symlink("real.txt", tmp.path().join("link.txt")).unwrap();
+        // A symlink loop must not cause infinite recursion either.
+        std::os::unix::fs::symlink(".", tmp.path().join("loop")).unwrap();
+
+        assert!(duplicates_in(tmp.path(), true).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_are_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let a = write(tmp.path(), "a.txt", "same");
+        let b = write(tmp.path(), "b.txt", "same");
+        let locked = write(tmp.path(), "c.txt", "same");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            return; // Running as root: permissions aren't enforced.
+        }
+
+        assert_eq!(duplicates_in(tmp.path(), false), vec![vec![a, b]]);
+    }
+
+    #[test]
+    fn prompt_retries_until_valid_choice() {
+        let mut input = Cursor::new("abc\n5\n\n2\n");
+        assert_eq!(ask_which_to_keep(&mut input, 3).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn prompt_accepts_zero_to_keep_all() {
+        let mut input = Cursor::new("0\n");
+        assert_eq!(ask_which_to_keep(&mut input, 3).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn prompt_returns_none_when_input_ends() {
+        // Regression: end of input used to loop forever.
+        let mut input = Cursor::new("not a number\n");
+        assert_eq!(ask_which_to_keep(&mut input, 3).unwrap(), None);
+    }
 }
