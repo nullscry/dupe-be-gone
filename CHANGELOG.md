@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changed
+
+- Relicensed from GPL-3.0 to MIT OR Apache-2.0.
 - Updated to Rust edition 2024, sha2 0.11 and current clap and rayon.
 
 ## 0.1.0

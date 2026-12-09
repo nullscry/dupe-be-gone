@@ -81,3 +81,8 @@ Options:
   early, the tool exits without deleting anything.
 - Symlinks and special files are never followed or deleted, and files that
   can't be read are reported and skipped.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
