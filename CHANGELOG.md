@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Updated to Rust edition 2024, sha2 0.11 and current clap and rayon.
+
 ## 0.1.0
 
 ### Fixed

@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     error::Error,
     fs,
-    io::{self, BufRead},
+    io::{self, BufRead, Read},
     path::{Path, PathBuf},
 };
 
@@ -61,7 +61,15 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
 fn hash_file(path: &Path) -> io::Result<Hash> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     Ok(hasher.finalize().into())
 }
 
@@ -247,6 +255,28 @@ mod tests {
 
         assert!(duplicates_in(tmp.path(), false).is_empty());
         assert_eq!(duplicates_in(tmp.path(), true), vec![vec![a, b]]);
+    }
+
+    #[test]
+    fn hash_matches_sha256_of_contents() {
+        let tmp = TempDir::new().unwrap();
+        let small = tmp.path().join("small");
+        fs::write(&small, "hello\n").unwrap();
+        assert_eq!(
+            hex(&hash_file(&small).unwrap()),
+            "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        );
+        // Larger than the read buffer, so it is hashed in several chunks.
+        let large = tmp.path().join("large");
+        fs::write(&large, vec![b'a'; 200_000]).unwrap();
+        assert_eq!(
+            hex(&hash_file(&large).unwrap()),
+            "2287d207f24a941ff3b56c04c8a25ad56b63e3023207b3bb5b4ac0c9869d74be"
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]
